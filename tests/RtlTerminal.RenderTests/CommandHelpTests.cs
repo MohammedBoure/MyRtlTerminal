@@ -158,6 +158,34 @@ internal static partial class Program
             if ((bool)Call("TryHandleEnterCommand", pane)!)
                 throw new Exception("Bare 'dirs' must pass through to PowerShell/Bash.");
 
+            // Startup update check must be disabled; PowerShell update check must default to Off.
+            if (typeof(MainWindow).GetMethod("CheckForUpdatesOnStartupAsync", flags | BindingFlags.Static) is not null)
+                throw new Exception("Automatic startup update check must be disabled.");
+            var defaultEnv = TerminalEnvironment.Create(new Hashtable());
+            if (!defaultEnv.TryGetValue("POWERSHELL_UPDATECHECK", out var updateCheck) || updateCheck != "Off")
+                throw new Exception("POWERSHELL_UPDATECHECK must default to Off.");
+            var customEnv = TerminalEnvironment.Create(new Hashtable { ["POWERSHELL_UPDATECHECK"] = "LTS" });
+            if (customEnv["POWERSHELL_UPDATECHECK"] != "LTS")
+                throw new Exception("Explicit POWERSHELL_UPDATECHECK override must be preserved.");
+
+            // Initial focus target must be TerminalTextBox, and SearchBar effect must stay lazy until opened.
+            if (!ReferenceEquals(FocusManager.GetFocusedElement(window), window.FindName("TerminalTextBox")))
+                throw new Exception("Initial focused element must be TerminalTextBox.");
+            var searchBar = (Border)window.FindName("SearchBar");
+            if (searchBar.Effect is not null)
+                throw new Exception("SearchBar DropShadowEffect should be deferred until opened.");
+
+            // Early keystrokes before Session attaches must queue without crashing and clear on flush.
+            var earlyPane = Call("CreatePane", Enum.ToObject(profileType, 1))!;
+            Call("QueueStartupInput", earlyPane, "echo ");
+            Call("QueueStartupInput", earlyPane, "hi\r");
+            var queued = (List<string>?)paneType.GetProperty("PendingStartupInput")!.GetValue(earlyPane);
+            if (queued is null || string.Concat(queued) != "echo hi\r")
+                throw new Exception("Early startup input was not queued in order.");
+            Call("FlushStartupInput", earlyPane);
+            if (paneType.GetProperty("PendingStartupInput")!.GetValue(earlyPane) is not null)
+                throw new Exception("PendingStartupInput was not cleared on flush.");
+
             Console.WriteLine("PASS minimal chrome (no bars/external popup), PowerShell key forwarding, and fast quiet startup");
         }
         finally

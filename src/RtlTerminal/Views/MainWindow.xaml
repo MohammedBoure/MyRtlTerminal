@@ -13,6 +13,9 @@
         Background="{DynamicResource TerminalBackgroundBrush}"
         WindowStyle="None"
         ResizeMode="CanResize"
+        FocusManager.FocusedElement="{Binding ElementName=TerminalTextBox}"
+        Activated="Window_Activated"
+        ContentRendered="Window_ContentRendered"
         Loaded="Window_Loaded"
         Closing="Window_Closing"
         Closed="Window_Closed"
@@ -793,7 +796,7 @@
                      Foreground="{DynamicResource TerminalForegroundBrush}"
                      BorderThickness="0"
                      Padding="10,10,2,10"
-                     FontFamily="{x:Static local:BundledFonts.DefaultFamily}"
+                     FontFamily="Consolas"
                      FontSize="14"
                      Cursor="IBeam"
                      FlowDirection="LeftToRight"
@@ -826,9 +829,6 @@
                 CornerRadius="6"
                 Padding="6,4"
                 Visibility="Collapsed">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="12" ShadowDepth="2" Direction="270" Opacity="0.35" Color="Black" />
-            </Border.Effect>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Grid Width="180" Height="26" VerticalAlignment="Center" Margin="0,0,6,0">
                     <TextBox x:Name="SearchTextBox"

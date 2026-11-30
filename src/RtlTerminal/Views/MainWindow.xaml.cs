@@ -58,7 +58,7 @@ public partial class MainWindow : Window
         UpdateShortcutLabels();
         LocationChanged += (_, _) => UpdatePaneSizing();
         SmartRtlMenuItem.IsChecked = true;
-        _renderTimer = new DispatcherTimer(DispatcherPriority.Background)
+        _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
             Interval = TimeSpan.FromMilliseconds(16)
         };
@@ -68,10 +68,12 @@ public partial class MainWindow : Window
         using (StartupPerformance.Measure("MainWindow.Profiles"))
         {
             _defaultProfile = LoadDefaultProfile();
-            _defaultWslDistribution = AppSettings.LoadWslDistribution() ?? WslProfiles.DefaultDistribution();
+            _defaultWslDistribution = _defaultProfile == TerminalProfile.Wsl
+                ? AppSettings.LoadWslDistribution() ?? WslProfiles.DefaultDistribution()
+                : AppSettings.LoadWslDistribution();
         }
         _historySize = AppSettings.LoadHistorySize();
-        using (StartupPerformance.Measure("MainWindow.Fonts")) { ApplySavedFontSettings(); UpdateFontMetrics(); }
+        using (StartupPerformance.Measure("MainWindow.Fonts")) ApplySavedFontSettings();
         using (StartupPerformance.Measure("MainWindow.Language")) InitializeUiLanguage();
         InitializeWindowStatus();
         InitializeQuickInput();
@@ -133,16 +135,25 @@ public partial class MainWindow : Window
         catch (System.Runtime.InteropServices.COMException) { return false; }
     }
 
-    private sealed record PrelaunchedShellResult(
-        TerminalProfile Profile,
-        string? WslDistribution,
-        string? StartupDirectory,
-        ConPtySession? Session,
-        short Columns,
-        short Rows,
-        Exception? Error);
+    private sealed class PrelaunchedShell
+    {
+        public TerminalProfile Profile { get; init; }
+        public string? WslDistribution { get; init; }
+        public string? StartupDirectory { get; init; }
+        public ConPtySession? Session { get; init; }
+        public TerminalBuffer? Buffer { get; init; }
+        public CancellationTokenSource? CancellationTokenSource { get; init; }
+        public short Columns { get; init; }
+        public short Rows { get; init; }
+        public Exception? Error { get; init; }
+        public object Gate { get; } = new();
+        public TerminalPane? AttachedPane { get; set; }
+        public TerminalSnapshot? LatestSnapshot { get; set; }
+        public int PendingBells { get; set; }
+        public bool SessionEnded { get; set; }
+    }
 
-    private static Task<PrelaunchedShellResult>? _prelaunchedShellTask;
+    private static Task<PrelaunchedShell>? _prelaunchedShellTask;
 
     internal static void PrelaunchInitialShell()
     {
@@ -161,22 +172,67 @@ public partial class MainWindow : Window
             var directory = profile == TerminalProfile.Wsl
                 ? wslDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
                 : startupDirectory;
+            var historySize = AppSettings.LoadHistorySize();
 
             ConPtySession? session = null;
+            CancellationTokenSource? cts = null;
             try
             {
                 using (StartupPerformance.Measure("Terminal.CreatePseudoConsole"))
                     session = new ConPtySession(initialCols, initialRows);
+                var buffer = new TerminalBuffer(initialCols, initialRows, historySize);
                 using (StartupPerformance.Measure("Terminal.ConPtyStart"))
                     session.Start(shellCommand, directory);
-                return new PrelaunchedShellResult(profile, wslDistribution, startupDirectory, session, initialCols, initialRows, null);
+                cts = new CancellationTokenSource();
+                var state = new PrelaunchedShell
+                {
+                    Profile = profile,
+                    WslDistribution = wslDistribution,
+                    StartupDirectory = startupDirectory,
+                    Session = session,
+                    Buffer = buffer,
+                    CancellationTokenSource = cts,
+                    Columns = initialCols,
+                    Rows = initialRows
+                };
+                // Drain output and answer ConPTY VT queries immediately while the UI loads.
+                _ = Task.Run(() => DrainPrelaunchedOutput(state));
+                return state;
             }
             catch (Exception ex)
             {
+                cts?.Dispose();
                 session?.Dispose();
-                return new PrelaunchedShellResult(profile, wslDistribution, startupDirectory, null, initialCols, initialRows, ex);
+                return new PrelaunchedShell
+                {
+                    Profile = profile,
+                    WslDistribution = wslDistribution,
+                    StartupDirectory = startupDirectory,
+                    Columns = initialCols,
+                    Rows = initialRows,
+                    Error = ex
+                };
             }
         });
+    }
+
+    internal static void DisposePrelaunchedShell()
+    {
+        if (Interlocked.Exchange(ref _prelaunchedShellTask, null) is not { } task)
+            return;
+
+        _ = task.ContinueWith(completed =>
+        {
+            if (!completed.IsCompletedSuccessfully) return;
+            var pre = completed.Result;
+            if (pre.Session is null) return;
+            try { pre.Session.Dispose(); }
+            finally
+            {
+                pre.CancellationTokenSource?.Cancel();
+                pre.CancellationTokenSource?.Dispose();
+            }
+        }, TaskScheduler.Default);
     }
 
     private void Window_Loaded(object sender, RoutedEventArgs e)
@@ -194,11 +250,36 @@ public partial class MainWindow : Window
             if (_windowClosed) return;
             RefreshContextMenuIntegrationState();
             if (!App.PerformanceProbe)
-            {
                 PromptForContextMenuIntegration();
-                _ = CheckForUpdatesOnStartupAsync();
-            }
         }));
+    }
+
+    private void Window_ContentRendered(object? sender, EventArgs e)
+    {
+        if (!_windowClosed && IsActive && !IsTextOverlayOpen())
+            FocusActiveTerminal();
+    }
+
+    private void Window_Activated(object? sender, EventArgs e)
+    {
+        if (_windowClosed || IsTextOverlayOpen() || OwnedWindows.Count > 0)
+            return;
+        if (Keyboard.FocusedElement is null || ReferenceEquals(Keyboard.FocusedElement, this))
+            FocusActiveTerminal();
+    }
+
+    private bool IsTextOverlayOpen() =>
+        SearchBar.Visibility == Visibility.Visible || _renamingTab is not null || _quickWindow is not null;
+
+    private void FocusActiveTerminal()
+    {
+        if (_windowClosed) return;
+        var view = ActiveView;
+        if (!view.IsKeyboardFocusWithin)
+        {
+            view.Focus();
+            Keyboard.Focus(view);
+        }
     }
 
     private void CreateTerminalTab(
@@ -210,12 +291,12 @@ public partial class MainWindow : Window
     {
         using var timing = StartupPerformance.Measure("Terminal.CreateTab");
         var pane = CreatePane(profile);
-        if (profile == TerminalProfile.Wsl) pane.WslDistribution = wslDistribution ?? _defaultWslDistribution;
+        if (profile == TerminalProfile.Wsl) pane.WslDistribution = wslDistribution ?? (_defaultWslDistribution ??= WslProfiles.DefaultDistribution());
         var tab = new TerminalTab(pane);
         _tabs.Add(tab);
         ShowTab(tab);
         StartPaneCore(pane, requestedStartupDirectory, false, backgroundStart);
-        ActiveView.Focus();
+        FocusActiveTerminal();
     }
 
     // Prefer side by side; narrow panes split into a top and bottom pair.
@@ -289,11 +370,70 @@ public partial class MainWindow : Window
             if (prelaunch is not null)
             {
                 var pre = await prelaunch;
+                if (_windowClosed || !_tabs.Any(tab => tab.Panes.Contains(pane)))
+                {
+                    if (pre.Session is not null)
+                    {
+                        await Task.Run(pre.Session.Dispose);
+                        pre.CancellationTokenSource?.Cancel();
+                        pre.CancellationTokenSource?.Dispose();
+                    }
+                    StartupPerformance.Mark("Terminal.StartupSessionDiscarded");
+                    return;
+                }
                 if (pre.Error is not null) throw pre.Error;
-                session = pre.Session!;
-                startupDirectory = pre.StartupDirectory;
-                pane.Buffer = new TerminalBuffer(pre.Columns, pre.Rows, _historySize);
-                pane.GridSize = (pre.Columns, pre.Rows);
+
+                TerminalSnapshot? initialSnapshot;
+                int pendingBells;
+                lock (pre.Gate)
+                {
+                    pane.Buffer = pre.Buffer;
+                    pane.GridSize = (pre.Columns, pre.Rows);
+                    pane.CancellationTokenSource = pre.CancellationTokenSource;
+                    pane.SessionEnded = pre.SessionEnded;
+                    pane.Session = pre.Session;
+                    pre.AttachedPane = pane;
+                    initialSnapshot = pre.LatestSnapshot;
+                    pendingBells = pre.PendingBells;
+                    pre.PendingBells = 0;
+                    startupDirectory = pre.StartupDirectory;
+                }
+
+                FlushStartupInput(pane);
+                if (pendingBells > 0 && !_windowClosed)
+                    _terminalBell.Notify(_bellWindowActive);
+
+                if (pane.View.ViewportWidth > 0 && pane.View.ViewportHeight > 0)
+                {
+                    var liveColumns = GetColumns(pane.View);
+                    var liveRows = GetRows(pane.View);
+                    if (pane.GridSize != (liveColumns, liveRows))
+                    {
+                        initialSnapshot = pane.Buffer!.Resize(liveColumns, liveRows);
+                        pane.Session!.Resize(liveColumns, liveRows);
+                        pane.GridSize = (liveColumns, liveRows);
+                    }
+                }
+                else
+                {
+                    QueueViewportResize();
+                }
+
+                if (pane.Profile != TerminalProfile.Wsl && startupDirectory is not null)
+                    ObserveDirectory(pane, startupDirectory);
+                if (initialSnapshot?.WorkingDirectory is not null)
+                    ObserveDirectory(pane, TerminalDirectory.FromReport(initialSnapshot.WorkingDirectory, pane.WslDistribution));
+
+                if (initialSnapshot is not null)
+                {
+                    if (initialSnapshot.Modes.SynchronizedOutput)
+                        SuspendRendering(pane, initialSnapshot.Revision);
+                    else
+                        Render(pane, initialSnapshot);
+                }
+
+                UpdateSelectedDirectory();
+                return;
             }
             else
             {
@@ -334,6 +474,7 @@ public partial class MainWindow : Window
                 return;
             }
             pane.Session = session;
+            FlushStartupInput(pane);
             if (backgroundStart) QueueViewportResize();
 
             if (pane.Profile != TerminalProfile.Wsl && startupDirectory is not null)
@@ -401,6 +542,8 @@ public partial class MainWindow : Window
         _renderTimer.Stop(); _resizeTimer.Stop();
         _macroCancellation?.Cancel();
         _macroRecorder = null;
+        if (_tabs.Count == 0)
+            DisposePrelaunchedShell();
         foreach (var pane in _tabs.SelectMany(tab => tab.Panes))
         {
             pane.IsShown = false;
@@ -793,11 +936,19 @@ public partial class MainWindow : Window
         object sender,
         TextCompositionEventArgs e)
     {
-        if (ActiveSession is null || string.IsNullOrEmpty(e.Text))
+        if (ActivePane is not { } pane || string.IsNullOrEmpty(e.Text))
             return;
 
-        TrackTypedText(ActivePane, e.Text);
-        SendUserInput(ActivePane, e.Text);
+        if (pane.Session is null)
+        {
+            if (!pane.SessionEnded)
+                QueueStartupInput(pane, e.Text);
+            e.Handled = true;
+            return;
+        }
+
+        TrackTypedText(pane, e.Text);
+        SendUserInput(pane, e.Text);
         e.Handled = true;
     }
 
@@ -1128,17 +1279,6 @@ public partial class MainWindow : Window
         RoutedEventArgs e)
     {
         await CheckForUpdatesAsync(manual: true);
-    }
-
-    private async Task CheckForUpdatesOnStartupAsync()
-    {
-        // Let terminal startup finish before performing optional network I/O.
-        await Task.Delay(TimeSpan.FromSeconds(1.5));
-
-        if (!IsLoaded)
-            return;
-
-        await CheckForUpdatesAsync(manual: false);
     }
 
     private async Task CheckForUpdatesAsync(bool manual)
@@ -2059,7 +2199,7 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
-        if (ActiveSession is null)
+        if (ActivePane is not { } pane || (pane.Session is null && pane.SessionEnded))
             return;
 
         var controlPressed = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
@@ -2085,8 +2225,13 @@ public partial class MainWindow : Window
                 CopySelection();
             else
             {
-                TrackCommandKeyDown(ActivePane, Key.C, ModifierKeys.Control);
-                SendUserKey(ActivePane, "\x03", Key.C, Keyboard.Modifiers);
+                if (pane.Session is null)
+                    QueueStartupInput(pane, "\x03");
+                else
+                {
+                    TrackCommandKeyDown(pane, Key.C, ModifierKeys.Control);
+                    SendUserKey(pane, "\x03", Key.C, Keyboard.Modifiers);
+                }
             }
 
             e.Handled = true;
@@ -2102,7 +2247,8 @@ public partial class MainWindow : Window
 
         if (controlPressed && GetEffectiveKey(e) == Key.Space)
         {
-            SendUserKey(ActivePane, "\0", Key.Space, Keyboard.Modifiers);
+            if (pane.Session is null) QueueStartupInput(pane, "\0");
+            else SendUserKey(pane, "\0", Key.Space, Keyboard.Modifiers);
             e.Handled = true;
             return;
         }
@@ -2116,9 +2262,14 @@ public partial class MainWindow : Window
 
         if (controlPressed && e.Key >= Key.A && e.Key <= Key.Z)
         {
-            TrackCommandKeyDown(ActivePane, e.Key, Keyboard.Modifiers);
             var controlCharacter = (char)(e.Key - Key.A + 1);
-            SendUserKey(ActivePane, controlCharacter.ToString(), e.Key, Keyboard.Modifiers);
+            if (pane.Session is null)
+                QueueStartupInput(pane, controlCharacter.ToString());
+            else
+            {
+                TrackCommandKeyDown(pane, e.Key, Keyboard.Modifiers);
+                SendUserKey(pane, controlCharacter.ToString(), e.Key, Keyboard.Modifiers);
+            }
             e.Handled = true;
             return;
         }
@@ -2129,8 +2280,13 @@ public partial class MainWindow : Window
             InputLanguageManager.Current.CurrentInputLanguage
                 .TwoLetterISOLanguageName == "fa")
         {
-            TrackTypedText(ActivePane, "\u061f");
-            SendUserInput(ActivePane, "\u061f");
+            if (pane.Session is null)
+                QueueStartupInput(pane, "\u061f");
+            else
+            {
+                TrackTypedText(pane, "\u061f");
+                SendUserInput(pane, "\u061f");
+            }
             e.Handled = true;
             return;
         }
@@ -2140,18 +2296,20 @@ public partial class MainWindow : Window
         if (altPressed && !controlPressed && key >= Key.A && key <= Key.Z)
         {
             var letter = (char)((shiftPressed ? 'A' : 'a') + (key - Key.A));
-            SendUserKey(ActivePane, "\x1b" + letter, key, Keyboard.Modifiers);
+            if (pane.Session is null)
+                QueueStartupInput(pane, "\x1b" + letter);
+            else
+                SendUserKey(pane, "\x1b" + letter, key, Keyboard.Modifiers);
             e.Handled = true;
             return;
         }
-        if (key == Key.Enter && !shiftPressed && !altPressed && !controlPressed &&
-            TryHandleEnterCommand(ActivePane))
+        if (pane.Session is not null && key == Key.Enter && !shiftPressed && !altPressed && !controlPressed &&
+            TryHandleEnterCommand(pane))
         {
             e.Handled = true;
             return;
         }
 
-        TrackCommandKeyDown(ActivePane, key, Keyboard.Modifiers);
         var sequence = GetTerminalKeySequence(
             key,
             shiftPressed,
@@ -2162,7 +2320,13 @@ public partial class MainWindow : Window
         if (sequence is null)
             return;
 
-        SendUserKey(ActivePane, sequence, key, Keyboard.Modifiers);
+        if (pane.Session is null)
+            QueueStartupInput(pane, sequence);
+        else
+        {
+            TrackCommandKeyDown(pane, key, Keyboard.Modifiers);
+            SendUserKey(pane, sequence, key, Keyboard.Modifiers);
+        }
         e.Handled = true;
     }
 
@@ -2385,6 +2549,29 @@ public partial class MainWindow : Window
         DeferredClipboardFiles.Clear();
     }
 
+    private static void QueueStartupInput(TerminalPane pane, string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        pane.PendingStartupInput ??= [];
+        pane.PendingStartupInput.Add(text);
+    }
+
+    private static void FlushStartupInput(TerminalPane pane)
+    {
+        if (pane.PendingStartupInput is not { Count: > 0 } pending ||
+            pane.Session is not { } session ||
+            pane.SessionEnded)
+        {
+            pane.PendingStartupInput = null;
+            return;
+        }
+
+        var combined = string.Concat(pending);
+        pane.PendingStartupInput = null;
+        pane.HasUserInput = true;
+        session.Write(combined);
+    }
+
     private void ReadOutputLoop(TerminalPane pane)
     {
         var session = pane.Session;
@@ -2398,12 +2585,33 @@ public partial class MainWindow : Window
             return;
         }
 
+        RunOutputLoop(session, buffer, cancellationTokenSource.Token, prelaunched: null, fixedPane: pane);
+    }
+
+    private static void DrainPrelaunchedOutput(PrelaunchedShell prelaunched)
+    {
+        if (prelaunched.Session is not { } session ||
+            prelaunched.Buffer is not { } buffer ||
+            prelaunched.CancellationTokenSource is not { } cts)
+        {
+            return;
+        }
+
+        RunOutputLoop(session, buffer, cts.Token, prelaunched: prelaunched, fixedPane: null);
+    }
+
+    private static void RunOutputLoop(
+        ConPtySession session,
+        TerminalBuffer buffer,
+        CancellationToken cancellationToken,
+        PrelaunchedShell? prelaunched,
+        TerminalPane? fixedPane)
+    {
         var bytes = new byte[8192];
         var characters = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
         var decoder = Encoding.UTF8.GetDecoder();
         var firstOutput = true;
         long nextCompatibilityCheck = 0;
-        var cancellationToken = cancellationTokenSource.Token;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -2445,23 +2653,57 @@ public partial class MainWindow : Window
                 nextCompatibilityCheck = Environment.TickCount64 + 1000;
             }
             var snapshot = buffer.Process(output);
-            var window = pane.Window ?? this;
+
+            foreach (var response in snapshot.Responses)
+                session.Write(response);
+
+            var pane = fixedPane;
+            if (pane is null && prelaunched is not null)
+            {
+                lock (prelaunched.Gate)
+                {
+                    pane = prelaunched.AttachedPane;
+                    if (pane is null)
+                    {
+                        prelaunched.LatestSnapshot = snapshot;
+                        prelaunched.PendingBells += buffer.ConsumePendingBells();
+                        continue;
+                    }
+                }
+            }
+
+            if (pane?.Window is not { } window)
+                continue;
+
             if (buffer.ConsumePendingBells() > 0 && !window._windowClosed)
                 window._terminalBell.Notify(window._bellWindowActive);
             pane.Playback?.Observe(snapshot);
             pane.Recorder?.Observe(snapshot);
             window.ObserveDirectory(pane, TerminalDirectory.FromReport(snapshot.WorkingDirectory, pane.WslDistribution));
 
-            foreach (var response in snapshot.Responses)
-                session.Write(response);
-
             if (snapshot.Modes.SynchronizedOutput)
                 window.SuspendRendering(pane, snapshot.Revision);
             else
                 window.QueueRender(pane, snapshot);
         }
-        pane.SessionEnded = true;
-        pane.Playback?.Close();
+
+        if (fixedPane is not null)
+        {
+            fixedPane.SessionEnded = true;
+            fixedPane.Playback?.Close();
+        }
+        else if (prelaunched is not null)
+        {
+            lock (prelaunched.Gate)
+            {
+                prelaunched.SessionEnded = true;
+                if (prelaunched.AttachedPane is { } attached)
+                {
+                    attached.SessionEnded = true;
+                    attached.Playback?.Close();
+                }
+            }
+        }
     }
 
     private void SuspendRendering(TerminalPane pane, long revision)
@@ -2478,6 +2720,7 @@ public partial class MainWindow : Window
 
     private void QueueRender(TerminalPane pane, TerminalSnapshot snapshot)
     {
+        bool flushNow;
         lock (_renderLock)
         {
             if (pane.Window is { } owner && !ReferenceEquals(owner, this)) { owner.QueueRender(pane, snapshot); return; }
@@ -2495,24 +2738,31 @@ public partial class MainWindow : Window
                 return;
 
             _renderStartQueued = true;
+            flushNow = true;
         }
 
-        Dispatcher.BeginInvoke(
-            DispatcherPriority.Background,
-            StartRenderTimer);
+        if (flushNow)
+        {
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.Render,
+                FlushPendingRender);
+        }
     }
 
-    private void StartRenderTimer()
+    private void FlushPendingRender()
     {
+        if (_windowClosed) return;
         lock (_renderLock)
             _renderStartQueued = false;
 
-        if (!_renderTimer.IsEnabled)
+        RenderTimer_Tick(null, EventArgs.Empty);
+        if (!_windowClosed && !_renderTimer.IsEnabled)
             _renderTimer.Start();
     }
 
     private void RenderTimer_Tick(object? sender, EventArgs e)
     {
+        if (_windowClosed) { _renderTimer.Stop(); return; }
         var panes = _activeTab?.Panes.ToArray() ?? [];
 
         foreach (var pane in panes)
@@ -2544,12 +2794,15 @@ public partial class MainWindow : Window
 
         foreach (var pane in _activeTab.Panes)
         {
-            bool pending;
+            TerminalSnapshot? pending;
             lock (_renderLock)
-                pending = pane.PendingSnapshot is not null;
+            {
+                pending = pane.PendingSnapshot;
+                if (pending is not null) pane.PendingSnapshot = null;
+            }
 
-            if (pending)
-                StartRenderTimer();
+            if (pending is not null)
+                Render(pane, pending);
             else if (pane.LastRenderedSnapshot is { } snapshot)
                 Render(pane, snapshot);
         }
@@ -2570,12 +2823,20 @@ public partial class MainWindow : Window
         var settings = AppSettings.LoadFont();
 
         if (settings is { } savedSettings)
-            ApplyFontSettings(savedSettings);
+            ApplyFontSettingsCore(savedSettings, initializing: true);
+        else
+        {
+            TerminalTextBox.FontFamily = BundledFonts.DefaultFamily;
+            UpdateFontMetrics();
+        }
     }
 
     private long _zoomReflowDue;
 
-    private void ApplyFontSettings(TerminalFontSettings settings)
+    private void ApplyFontSettings(TerminalFontSettings settings) =>
+        ApplyFontSettingsCore(settings, initializing: false);
+
+    private void ApplyFontSettingsCore(TerminalFontSettings settings, bool initializing)
     {
         foreach (var view in AllViews())
         {
@@ -2590,6 +2851,7 @@ public partial class MainWindow : Window
         }
 
         UpdateFontMetrics();
+        if (initializing) return;
         UpdateZoomMenuVisibility();
         // Hidden tabs get the new grid size when they are shown again.
         foreach (var pane in _tabs.SelectMany(tab => tab.Panes))
@@ -2721,6 +2983,7 @@ public partial class MainWindow : Window
         public bool HasUserInput { get; set; }
         public StringBuilder PendingCommandLine { get; } = new();
         public bool CommandLineDirty { get; set; }
+        public List<string>? PendingStartupInput { get; set; }
 #if CLI_TEST_LAB
         public IDisposable? CliLabLifetime { get; set; }
 #endif

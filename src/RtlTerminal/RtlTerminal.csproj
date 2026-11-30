@@ -31,6 +31,8 @@
     <UseWPF>true</UseWPF>
 
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != '' and '$(Configuration)' == 'Release'">true</PublishReadyToRun>
+    <TieredPGO>true</TieredPGO>
     <EnableCliTestLab Condition="'$(EnableCliTestLab)' == '' and '$(Configuration)' != 'Release'">true</EnableCliTestLab>
     <EnableCliTestLab Condition="'$(EnableCliTestLab)' == ''">false</EnableCliTestLab>
     <DefineConstants Condition="'$(EnableCliTestLab)' == 'true'">$(DefineConstants);CLI_TEST_LAB</DefineConstants>

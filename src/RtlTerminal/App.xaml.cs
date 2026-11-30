@@ -51,9 +51,9 @@ public partial class App : Application
             return;
         }
 
+        RtlTerminal.MainWindow.PrelaunchInitialShell();
         using (StartupPerformance.Measure("Startup.ThemeAndSettings"))
             AppTheme.Apply(AppSettings.LoadTheme(), ColorScheme.Find(AppSettings.LoadColorScheme()));
-        RtlTerminal.MainWindow.PrelaunchInitialShell();
         using (StartupPerformance.Measure("Startup.MainWindow.Construct")) MainWindow = new MainWindow();
         using (StartupPerformance.Measure("Startup.MainWindow.Show")) MainWindow.Show();
         if (PerformanceProbe)
@@ -71,6 +71,7 @@ public partial class App : Application
     }
     protected override void OnExit(ExitEventArgs e)
     {
+        RtlTerminal.MainWindow.DisposePrelaunchedShell();
         StartupPerformance.Mark("App.Exit");
         StartupPerformance.StopAsync().Wait(TimeSpan.FromMilliseconds(500));
         base.OnExit(e);

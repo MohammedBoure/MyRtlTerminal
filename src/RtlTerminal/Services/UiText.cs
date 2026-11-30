@@ -51,8 +51,9 @@ public sealed partial class UiText : MarkupExtension
     public static string Get(string source)
     {
         if (Current == UiLanguage.English) return source;
-        if (Catalog.TryGetValue(source, out var pair)) return Current == UiLanguage.Persian ? pair.Fa : pair.Ar;
-        foreach (var item in Templates)
+        var data = CatalogData.Value;
+        if (data.Catalog.TryGetValue(source, out var pair)) return Current == UiLanguage.Persian ? pair.Fa : pair.Ar;
+        foreach (var item in data.Templates)
         {
             var match = item.Pattern.Match(source);
             if (match.Success)
@@ -63,11 +64,15 @@ public sealed partial class UiText : MarkupExtension
     }
     public static string Format(string key, params object?[] args) => string.Format(CultureInfo.InvariantCulture, Get(key), args);
     public static string Paragraphs(string source) => string.Join("\n\n", source.Split("\n\n").Select(Get));
-    private static readonly List<(Regex Pattern, string Fa, string Ar)> Templates = [];
-    private static readonly Dictionary<string, (string Fa, string Ar)> Catalog = BuildCatalog();
-    private static Dictionary<string, (string Fa, string Ar)> BuildCatalog()
+    private sealed record TranslationTables(
+        Dictionary<string, (string Fa, string Ar)> Catalog,
+        List<(Regex Pattern, string Fa, string Ar)> Templates);
+    // Build translation tables lazily so English startups skip parsing and regex compilation.
+    private static readonly Lazy<TranslationTables> CatalogData = new(BuildCatalog);
+    private static TranslationTables BuildCatalog()
     {
         var result = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
+        var templates = new List<(Regex Pattern, string Fa, string Ar)>();
         var entries = TranslationData.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => (Line: line, Proxy: false))
             .Concat(ProxyTranslationData.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => (Line: line, Proxy: true)));
         foreach (var entry in entries)
@@ -82,10 +87,10 @@ public sealed partial class UiText : MarkupExtension
             {
                 var pattern = Regex.Escape(fields[0]);
                 for (var i = 0; i < 8; i++) pattern = pattern.Replace(Regex.Escape("{" + i + "}"), "(.*?)");
-                Templates.Add((new Regex("\\A" + pattern + "\\z", RegexOptions.Singleline | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)), fields[1], fields[2]));
+                templates.Add((new Regex("\\A" + pattern + "\\z", RegexOptions.Singleline | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)), fields[1], fields[2]));
             }
         }
-        return result;
+        return new TranslationTables(result, templates);
     }
     public static MessageBoxResult Show(Window owner, string text, string caption = "Rtl Terminal", MessageBoxButton button = MessageBoxButton.OK, MessageBoxImage image = MessageBoxImage.None)
         => MessageBox.Show(owner, Get(text), Get(caption), button, image);

@@ -18,6 +18,14 @@ public partial class MainWindow
 
     private void OpenSearchBar()
     {
+        SearchBar.Effect ??= new System.Windows.Media.Effects.DropShadowEffect
+        {
+            BlurRadius = 12,
+            ShadowDepth = 2,
+            Direction = 270,
+            Opacity = 0.35,
+            Color = Colors.Black
+        };
         SearchBar.Visibility = Visibility.Visible;
         var view = ActiveView;
         if (view.HasSelection)

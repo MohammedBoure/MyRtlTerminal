@@ -12,6 +12,8 @@ public static class TerminalEnvironment
         values["COLORTERM"] = "truecolor";
         values["TERM_PROGRAM"] = "RtlTerminal";
         values["CHERE_INVOKING"] = "1";
+        if (!values.ContainsKey("POWERSHELL_UPDATECHECK"))
+            values["POWERSHELL_UPDATECHECK"] = "Off";
         values[ShellPath.PercentVariable] = "%";
         // CMD emits its current directory on each prompt, without changing the
         // visible prompt or the user's persistent environment.
