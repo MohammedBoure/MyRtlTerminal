@@ -446,19 +446,21 @@ public sealed class TerminalView : ContentControl
         var claude = _snapshot.ClaudeLayout && _smartRtl && !_rowRtl && line.ContainsRightToLeft;
         var claudeCode = claude && SmartRtl.IsClaudeCodeLine(text);
         var claudeGrid = claude && (_snapshot.Modes.AlternateScreen || text.Any(c => c is >= '\u2500' and <= '\u257f'));
-        var claudeRtl = claude && !claudeCode && !claudeGrid && SmartRtl.FirstStrongRtl(text);
-        var rightAlign = !visualOrder && (_rowRtl || (claude ? claudeRtl : SmartRtl.ShouldRightAlign(line, _smartRtl, _snapshot.Modes.AlternateScreen)));
+        var openTuiGrid = _smartRtl && !_rowRtl && line.ContainsRightToLeft && _snapshot.Modes.AlternateScreen && _snapshot.PreserveTuiGrid;
+        var tableRow = !claudeCode && !claudeGrid && !openTuiGrid && _smartRtl && !_rowRtl && line.ContainsRightToLeft && SmartRtl.IsTableRow(text);
+        var claudeRtl = claude && !claudeCode && !claudeGrid && !tableRow && SmartRtl.FirstStrongRtl(text);
+        var rightAlign = !visualOrder && (_rowRtl || (!tableRow && (claude ? claudeRtl : SmartRtl.ShouldRightAlign(line, _smartRtl, _snapshot.Modes.AlternateScreen))));
         // Paragraph direction is independent of screen-grid alignment. Shaping
         // Arabic/Persian spans remains active even when Smart RTL is disabled.
         // A TUI owns absolute screen columns: Persian text must not reverse the
         // surrounding padding, borders, status labels or neighboring widgets.
         // Keep local RTL shaping, but only reverse a whole row when explicitly requested.
-        var baseRtl = !visualOrder && (_rowRtl || (claude ? claudeRtl : _smartRtl && !(_snapshot.Modes.AlternateScreen && _snapshot.PreserveTuiGrid) && line.ContainsRightToLeft));
+        var baseRtl = !visualOrder && (_rowRtl || (!tableRow && (claude ? claudeRtl : _smartRtl && !(_snapshot.Modes.AlternateScreen && _snapshot.PreserveTuiGrid) && line.ContainsRightToLeft)));
         var spans = visualOrder ? SmartRtl.GetVisualOrderSpans(text)
             : claudeCode ? SmartRtl.GetCodeSpans(text)
             : claudeGrid ? SmartRtl.GetFixedGridSpans(text)
-            : line.ContainsRightToLeft && _smartRtl && !_rowRtl && _snapshot.Modes.AlternateScreen && _snapshot.PreserveTuiGrid
-            ? SmartRtl.GetFixedGridSpans(text)
+            : openTuiGrid ? SmartRtl.GetFixedGridSpans(text)
+            : tableRow ? SmartRtl.GetTableGridSpans(text)
             : line.ContainsRightToLeft
             ? SmartRtl.GetDirectionalSpans(text, baseRtl)
             : text.Length == 0 ? [] : new[] { new DirectionalSpan(0, text.Length, false) };

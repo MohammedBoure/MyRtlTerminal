@@ -21,7 +21,9 @@ internal static class TerminalWordWrap
             var end = first + 1;
             while (end < source.Lines.Count && source.Lines[end].WrappedFromPrevious) end++;
             var outputStart = lines.Count;
-            if (end - first < 2 || !source.Lines.Skip(first).Take(end - first).Any(line => line.ContainsRightToLeft))
+            if (end - first < 2 ||
+                !source.Lines.Skip(first).Take(end - first).Any(line => line.ContainsRightToLeft) ||
+                source.Lines.Skip(first).Take(end - first).Any(line => SmartRtl.IsTableRow(line.Text)))
             {
                 for (var row = first; row < end; row++) lines.Add(source.Lines[row]);
                 if (source.CursorRow >= first && source.CursorRow < end) cursorRow = outputStart + source.CursorRow - first;

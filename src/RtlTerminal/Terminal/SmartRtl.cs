@@ -73,6 +73,83 @@ internal static class SmartRtl
         if (start < text.Length) result.Add(new(start, text.Length - start, false));
         return result;
     }
+    internal static bool IsTableRow(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return false;
+
+        var pipeCount = 0;
+        var hasPaddedPipe = false;
+        var hasLeadingPaddedPipe = false;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch is >= '\u2502' and <= '\u257f')
+                return true;
+
+            if (ch != '|')
+                continue;
+
+            pipeCount++;
+            var paddedBefore = i >= 2 && text[i - 1] == ' ' && text[i - 2] == ' ';
+            var paddedAfter = i + 2 < text.Length && text[i + 1] == ' ' && text[i + 2] == ' ';
+            if (paddedBefore || paddedAfter)
+                hasPaddedPipe = true;
+            if (paddedBefore && i + 1 < text.Length && text[i + 1] == ' ')
+                hasLeadingPaddedPipe = true;
+        }
+
+        if (pipeCount == 0)
+            return false;
+
+        if (pipeCount >= 2)
+        {
+            var trimmed = text.AsSpan().Trim();
+            if (trimmed.Length >= 2 && trimmed[0] == '|' && trimmed[^1] == '|')
+                return true;
+            if (hasPaddedPipe)
+                return true;
+        }
+
+        return pipeCount == 1 && hasLeadingPaddedPipe;
+    }
+
+    // Preserve column boundaries for pipe- and box-delimited tables while
+    // shaping and ordering each cell independently according to its own direction.
+    internal static IReadOnlyList<DirectionalSpan> GetTableGridSpans(string text)
+    {
+        var result = new List<DirectionalSpan>();
+        var start = 0;
+
+        void AddCell(int end)
+        {
+            if (end <= start)
+                return;
+
+            var cell = text[start..end];
+            var first = cell.EnumerateRunes()
+                .Select(GetStrongDirection)
+                .FirstOrDefault(d => d >= 0, 0);
+            var spans = GetDirectionalSpans(cell, first == 1);
+            foreach (var span in first == 1 ? spans.Reverse() : spans)
+                result.Add(span with { Start = span.Start + start });
+        }
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '|' || text[i] is >= '\u2500' and <= '\u257f')
+            {
+                AddCell(i);
+                result.Add(new DirectionalSpan(i, 1, false));
+                start = i + 1;
+            }
+        }
+
+        AddCell(text.Length);
+        return result;
+    }
+
     // Reorder text inside a widget without moving the widget's grid position.
     // Borders and multi-cell padding separate independent TUI text regions.
     internal static IReadOnlyList<DirectionalSpan> GetFixedGridSpans(string text)
@@ -164,7 +241,7 @@ internal static class SmartRtl
         }
 
         ResolveBracketDirections(text, directions);
-        ResolveNeutralDirections(directions, whitespace, baseDirection);
+        ResolveNeutralDirections(text, directions, whitespace, baseDirection);
 
         var spans = new List<DirectionalSpan>();
         var spanStart = 0;
@@ -258,7 +335,15 @@ internal static class SmartRtl
                 index);
 
             if (contentDirection < 0)
+            {
+                // Keep empty call/index brackets (e.g. foo(), arr[]) attached to their LTR token.
+                if (matchingBracket.Index > 0 && directions[matchingBracket.Index - 1] == 0)
+                {
+                    directions[matchingBracket.Index] = 0;
+                    directions[index] = 0;
+                }
                 continue;
+            }
 
             directions[matchingBracket.Index] = contentDirection;
             directions[index] = contentDirection;
@@ -287,6 +372,7 @@ internal static class SmartRtl
     }
 
     private static void ResolveNeutralDirections(
+        string text,
         int[] directions,
         bool[] whitespace,
         int baseDirection)
@@ -303,10 +389,18 @@ internal static class SmartRtl
 
             var start = index;
             var containsWhitespace = false;
+            var firstWhitespace = -1;
+            var lastWhitespace = -1;
 
             while (index < directions.Length && directions[index] < 0)
             {
-                containsWhitespace |= whitespace[index];
+                if (whitespace[index])
+                {
+                    containsWhitespace = true;
+                    if (firstWhitespace < 0)
+                        firstWhitespace = index;
+                    lastWhitespace = index;
+                }
                 index++;
             }
 
@@ -329,8 +423,32 @@ internal static class SmartRtl
             {
                 directions[neutralIndex] = resolvedDirection;
             }
+
+            if (containsWhitespace && previousDirection != nextDirection)
+            {
+                // Keep code/number suffix symbols (e.g. 55-70%, C++) attached to the preceding LTR token.
+                if (previousDirection == 0 && firstWhitespace > start)
+                {
+                    for (var k = start; k < firstWhitespace && IsLtrAttachedSuffix(text[k]); k++)
+                        directions[k] = 0;
+                }
+
+                // Keep path/identifier/flag prefixes (e.g. ~/Desktop, _fillOrders, \u2500, --flag)
+                // attached to the following LTR token.
+                if (nextDirection == 0 && lastWhitespace + 1 < index)
+                {
+                    for (var k = index - 1; k > lastWhitespace && IsLtrAttachedPrefix(text[k]); k--)
+                        directions[k] = 0;
+                }
+            }
         }
     }
+
+    private static bool IsLtrAttachedPrefix(char ch) =>
+        ch is '~' or '/' or '\\' or '_' or '.' or '-' or '+' or '$' or '%' or '@' or '#' or '*' or '&' or '!' or '^' or '\'' or '"' or '`';
+
+    private static bool IsLtrAttachedSuffix(char ch) =>
+        ch is '%' or '+' or '#' or '/' or '\\' or '_' or '*' or '\'' or '"' or '`';
 
     private static bool IsStrongRtlLetter(Rune rune)
     {

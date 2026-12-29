@@ -13,6 +13,8 @@ var tests = new (string Name, Action Run)[]
     ("modern TUI modes are tracked", ModernTuiModesAreTracked),
     ("emoji grapheme clusters keep terminal width", EmojiClustersKeepWidth),
     ("Persian text remains detectable for Smart RTL", PersianTextRemainsSmartRtl),
+    ("pipe tables preserve column boundaries for Smart RTL", PipeTablesPreserveColumnBoundaries),
+    ("mixed RTL preserves attached paths, symbols and empty call brackets", MixedRtlPreservesAttachedPathsAndIdentifiers),
     ("carriage return is immediate across reads", CarriageReturnIsImmediate),
     ("style changes preserve pending autowrap", StylePreservesWrap),
     ("status redraw clears old characters across reads", StatusRedraw),
@@ -300,6 +302,80 @@ static void PersianTextRemainsSmartRtl()
     Assert(spans.Any(span => span.IsRightToLeft) &&
         spans.Any(span => !span.IsRightToLeft),
         "mixed Persian/Latin direction spans were not preserved");
+}
+
+static void PipeTablesPreserveColumnBoundaries()
+{
+    const string header = "  # | المعرف / الملف        | المستوى | الملخص                           | القرار";
+    const string row = "  1 | 00 (Cand. A) -        | Low     | الإبقاء على extraArgs.gasLimit   | تقديم";
+    const string compact = "| الاسم | القيمة |";
+    const string summary = "الإجمالي (18 نتيجة): 0 Critical | 0 High | 0 Medium | 1 Low | 17 Info";
+    const string prose = "فاصل العمود | يُصنّف كحرف محايد";
+
+    Assert(SmartRtl.IsTableRow(header), "padded table header was not detected as a table row");
+    Assert(SmartRtl.IsTableRow(row), "padded table data row was not detected as a table row");
+    Assert(SmartRtl.IsTableRow(compact), "markdown pipe table row was not detected as a table row");
+    Assert(!SmartRtl.IsTableRow(summary), "summary prose with single-spaced pipes was misclassified as a table");
+    Assert(!SmartRtl.IsTableRow(prose), "single-pipe prose was misclassified as a table");
+
+    var headerSpans = SmartRtl.GetTableGridSpans(header);
+    var rowSpans = SmartRtl.GetTableGridSpans(row);
+    Assert(headerSpans.Sum(span => span.Length) == header.Length, "header table spans changed total length");
+    Assert(rowSpans.Sum(span => span.Length) == row.Length, "row table spans changed total length");
+
+    // Verify every '|' separator remains at its exact logical column offset.
+    int VisualOffsetOf(IReadOnlyList<DirectionalSpan> spans, int logicalIndex)
+    {
+        var visual = 0;
+        foreach (var span in spans)
+        {
+            if (logicalIndex >= span.Start && logicalIndex < span.Start + span.Length)
+                return visual + (span.IsRightToLeft ? span.Start + span.Length - 1 - logicalIndex : logicalIndex - span.Start);
+            visual += span.Length;
+        }
+        return -1;
+    }
+
+    for (var i = 0; i < header.Length; i++)
+    {
+        if (header[i] == '|')
+            Assert(VisualOffsetOf(headerSpans, i) == i, $"header pipe at {i} moved to {VisualOffsetOf(headerSpans, i)}");
+    }
+
+    for (var i = 0; i < row.Length; i++)
+    {
+        if (row[i] == '|')
+            Assert(VisualOffsetOf(rowSpans, i) == i, $"row pipe at {i} moved to {VisualOffsetOf(rowSpans, i)}");
+    }
+}
+
+static void MixedRtlPreservesAttachedPathsAndIdentifiers()
+{
+    static string[] LtrTokens(string text) =>
+        SmartRtl.GetDirectionalSpans(text, baseRightToLeft: true)
+            .Where(span => !span.IsRightToLeft)
+            .Select(span => text.Substring(span.Start, span.Length))
+            .ToArray();
+
+    var pathTokens = LtrTokens("التفاصيل الكاملة في ~/Desktop/paxos-findings/ALL_WAVE2.md وخطة");
+    Assert(pathTokens.Contains("~/Desktop/paxos-findings/ALL_WAVE2.md"),
+        $"home path prefix detached: [{string.Join(", ", pathTokens)}]");
+
+    var fnTokens = LtrTokens("الدالة _fillOrders() تصدر حدثاً");
+    Assert(fnTokens.Contains("_fillOrders()"),
+        $"leading underscore or empty parens detached: [{string.Join(", ", fnTokens)}]");
+
+    var escapeTokens = LtrTokens("فقط رموز \\u2500..\\u257f والمسافات");
+    Assert(escapeTokens.Contains("\\u2500..\\u257f"),
+        $"leading backslash detached: [{string.Join(", ", escapeTokens)}]");
+
+    var percentTokens = LtrTokens("نسبة القبول 55-70% في الاختبار");
+    Assert(percentTokens.Contains("55-70%"),
+        $"trailing percent detached: [{string.Join(", ", percentTokens)}]");
+
+    var callPeriodTokens = LtrTokens("والدوال مثل foo(). ");
+    Assert(callPeriodTokens.Contains("foo()"),
+        $"empty call brackets before period detached: [{string.Join(", ", callPeriodTokens)}]");
 }
 
 static void CarriageReturnIsImmediate()
